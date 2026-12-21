@@ -1,0 +1,785 @@
+---
+title: "MIS431 - Final Project"
+subtitle: "PrimeStop Convenience: Turning Fuel Customers into In-Store Shoppers"
+output: word_document
+---
+
+**Name**: Sushaini Perera Kumarapathiranage **G Number**: G01480781
+
+```{r setup, include=FALSE}
+# WHY:    Sets the default behavior of every chunk, so the Word report shows results (tables, plots)
+#         but hides the code. The code is shown once, in the Appendix, at the end.
+# FORMAT: knitr::opts_chunk$set(option = value, option = value)
+# PARTS:  echo = FALSE     -> do not print the code in the report body
+#         warning = FALSE  -> do not print R warnings in the report
+#         message = FALSE  -> do not print package messages in the report
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+```{r libraries, warning = FALSE, message = FALSE}
+library(tidyverse)
+library(tidymodels)
+library(vip)
+library(discrim)
+library(klaR)
+library(janitor)
+
+set.seed(314)
+
+# Load data
+pc <- read.csv("Datasets/primestop_customer_conversion.csv")
+```
+
+# Executive Summary
+
+**The problem.** PrimeStop Convenience wants to turn more fuel-only customers into in-store shoppers. In our simulated dataset of 8,000 customers, only 31.1% (2,485 customers) converted. Since In-store sales earn more profit than fuel, and Wawa, Sheetz, and Royal Farms are competing for the same customers, so this gap limits growth.
+
+**What we found.** Three findings stood out:
+
+1.  **Checkout wait time is strongly associated with conversion.** Customers at stores with typical waits of about 2 minutes converted at a rate of 48.1%, compared with 18.9% at stores with waits of about 6 minutes. Wait time is the strongest predictor.
+
+2.  **Offer value and channel are associated with different conversion rates.** Conversion was 21.4% with no offer and 44.5% with a \$3 offer. App offers also had higher observed conversion rates than pump-screen offers.
+
+3.  **Loyalty membership is associated with higher conversion.** About 39.6% of loyalty members converted, compared with 23.9% of non-members. Loyalty membership was also an important predictor of repeat convenience visits among customers who converted.
+
+Nearby competitors (27.1% vs. 35.6% conversion) and unhappy customers (23.1% vs. 33.0%) also pull conversion down. Among customers who do convert, how often they fuel up and whether they are loyalty members best explain how often they visit the store.
+
+**How well can we predict conversion?** Logistic regression was selected as the recommended classification model because of its interpretability. It achieved 73.6% accuracy and an AUC of 0.741 on held-out test data. LDA performed similarly, with a slightly higher AUC of 0.745. Logistic regression's accuracy was 4.7 percentage points above the 68.9% baseline. Among customers who converted, the regression model had an RMSE of 1.83 visits and a held-out R-squared of 0.183, indicating limited predictive fit.
+
+**Primary recommendation.** PrimeStop should investigate long checkout waits, test \$2–\$3 offers through controlled pilots, and strengthen loyalty enrollment. A separate pre-offer scoring model should be developed using only information available before an offer is selected. Randomized testing can then help identify which offers actually generate additional conversions.
+
+# 1. Introduction
+
+## 1.1 Business Problem & Context
+
+PrimeStop Convenience is a regional fuel and convenience retailer in Maryland, Virginia, and Washington, D.C. It has expanded into full-service stores with food service, car washes, and loyalty programs. At the same time, national chains such as Wawa, Royal Farms, and Sheetz have grown, and they are known for strong in-store food and convenience offerings.
+
+The strategic issue is that **too few fuel-only customers become convenience shoppers.** Many people stop only for gas and never go inside. This matters because in-store purchases bring higher profit margins than fuel, so every customer who starts shopping inside adds revenue and long-term value. Leadership wants to know who is most likely to convert, what holds others back, and where to invest in offers, loyalty, and store operations.
+
+## 1.2 Data Analysis Goals
+
+This report answers four business questions:
+
+1.  Which customer and store characteristics are linked to converting from fuel-only to in-store shopping?
+2.  Can we build classification models that predict whether a customer will convert?
+3.  Among customers who convert, how well can a regression model predict how many times they visit the store?
+4.  How do the models compare on data they have not seen, and what do the accuracy measures (AUC, RMSE, R-squared) mean in plain terms?
+
+**The dataset.** The data have one row per customer (simulated). The target variable is `converted` (1 = became a convenience shopper, 0 = fuel-only). The table below shows the number of rows and columns and the checks for missing values and duplicate rows.
+
+```{r data-checks}
+# WHY:    The guidelines ask us to report the size of the data and check for missing values and duplicates.
+# FORMAT: dim(data)    sum(is.na(data))    sum(duplicated(data))
+# PARTS:  dim(pc)[1] / dim(pc)[2] -> number of rows / number of columns
+#         is.na(pc)               -> TRUE for every missing cell; sum() counts the TRUEs
+#         duplicated(pc)          -> TRUE for each row that exactly repeats an earlier row
+#         tibble()                -> puts the results in one small table so they print neatly
+data_checks <- tibble(rows = dim(pc)[1],
+                      columns = dim(pc)[2],
+                      missing_values = sum(is.na(pc)),
+                      duplicate_rows = sum(duplicated(pc)),
+                      duplicate_customer_ids = sum(duplicated(pc$customer_id)))
+data_checks
+```
+
+The data have 8,000 rows and 34 columns, with **0 missing values and 0 duplicates**, so no cleaning was needed. (The word "None" in `offer_channel` and `most_purchased_category` is a real category, meaning no offer or no purchase, not a missing value.) Overall, 2,485 customers (31.1%) converted.
+
+**Variables removed before modeling.** To avoid *data leakage* (using information that is only known after the customer converts), we removed `total_convenience_visits`, `avg_convenience_purchase_amount`, and `most_purchased_category`. We also removed the ID columns `customer_id` and `store_id`, which carry no meaning for prediction. Finally, we removed `state`, because every county belongs to exactly one state, so `state` just repeats what `county` already says. Keeping both would give the models the same information twice and make them unstable.
+
+## 1.3 Analytical Roadmap
+
+This report first conducts exploratory analysis, then evaluates three machine learning classification models, followed by a regression model, and finally concludes with data-driven recommendations for PrimeStop leadership.
+
+# 2. Exploratory Data Analysis (EDA)
+
+We asked six questions linking customer and store characteristics to `converted`. Each has a rationale, a method, numerical findings, and a business interpretation. "Conversion rate" below means the percentage of customers in a group who became in-store shoppers.
+
+```{r eda-prep}
+# WHY:    Makes a copy of the data for EDA where the 0/1 target has readable labels, so tables and
+#         plots say "Fuel-only" and "Converted" instead of 0 and 1.
+# FORMAT: new_data <- old_data %>% mutate(new_column = factor(old_column, levels = c(...), labels = c(...)))
+# PARTS:  mutate()  -> creates a new column
+#         factor()  -> turns a variable into a category
+#         levels    -> the values that exist in the data (0 and 1)
+#         labels    -> the names displayed instead (0 = "Fuel-only", 1 = "Converted")
+eda <- pc %>%
+  mutate(converted_f = factor(converted, levels = c(0, 1),
+                              labels = c("Fuel-only", "Converted")))
+```
+
+## 2.1 Six Exploratory Questions
+
+### Q1. Does a bigger offer increase conversion?
+
+**A. Rationale.** Offers are the lever marketing controls most directly. Knowing how conversion responds to the offer amount, and to the channel used, helps decide how much to spend and where.
+
+**B. Method.** `group_by()` summaries of conversion rate by offer value, then by offer channel and value together.
+
+```{r q1}
+# WHY:    Q1 - how does conversion change with the offer value (and the channel it was sent by)?
+# FORMAT: result <- data %>% group_by(grouping_variable) %>% summarise(new_name = calculation, ...)
+# PARTS:  group_by()      -> splits customers into groups (here: offer value $0, $1, $2, $3)
+#         summarise()     -> collapses each group into one row of statistics
+#         n()             -> number of customers in the group
+#         mean(converted) -> share who converted (average of a 0/1 column); x100 makes it a percent
+#         round(x, 1)     -> rounds to 1 decimal place
+#         Second table: same code, but grouping by TWO variables (offer_channel, offer_value_dollars)
+q1 <- eda %>%
+  group_by(offer_value_dollars) %>%
+  summarise(customers = n(),
+            conversion_rate_pct = round(mean(converted) * 100, 1))
+q1
+
+q1_channel <- eda %>%
+  group_by(offer_channel, offer_value_dollars) %>%
+  summarise(customers = n(),
+            conversion_rate_pct = round(mean(converted) * 100, 1))
+q1_channel
+```
+
+**C. Analysis & Findings.** Conversion rises with offer value: 21.4% with no offer, 27.9% at \$1, 38.2% at \$2, and 44.5% at \$3. App offers beat pump-screen offers at every value (30.7% vs. 25.9% at \$1, 40.0% vs. 36.8% at \$2, 47.5% vs. 42.2% at \$3).
+
+**D. Interpretation.** Higher offer values and app-based offers are associated with higher conversion rates in our dataset. Customers receiving a \$3 offer had a conversion rate roughly twice that of customers receiving no offer. However, this comparison does not establish that larger offers caused the increase. Differences in customer characteristics, store conditions, or how offers were assigned could explain part of the gap. The increase also becomes smaller from \$2 to \$3 (+6.3 percentage points) than from \$1 to \$2 (+10.3 percentage points). Since offer costs are not available, PrimeStop should test whether the additional conversions from larger offers generate enough profit to justify the expense.
+
+### Q2. Are loyalty members more likely to convert?
+
+**A. Rationale.** The loyalty program is a major investment, so we want to know whether members actually shop inside more.
+
+**B. Method.** A contingency table with `tabyl()` (counts), plus a `group_by()` conversion rate.
+
+```{r q2}
+# WHY:    Q2 - are customers enrolled in loyalty more likely to convert? (tabyl + group_by)
+# FORMAT: tabyl_result <- data %>% tabyl(row_variable, column_variable)
+# PARTS:  tabyl() -> a contingency table: counts for every combination of two categories
+#         rows = enrolled_in_loyalty (0 = not enrolled, 1 = enrolled); columns = Fuel-only / Converted
+#         The group_by() table below turns those counts into a conversion-rate percentage.
+q2_tabyl <- eda %>% tabyl(enrolled_in_loyalty, converted_f)
+q2_tabyl
+
+q2 <- eda %>%
+  group_by(enrolled_in_loyalty) %>%
+  summarise(customers = n(),
+            conversion_rate_pct = round(mean(converted) * 100, 1))
+q2
+```
+
+**C. Analysis & Findings.** 39.6% of loyalty members converted (1,448 of 3,657), compared with 23.9% of non-members (1,037 of 4,343), a gap of about 16 percentage points.
+
+**D. Interpretation.** Loyalty members had a higher conversion rate than non-members (39.6% versus 23.9%). This association may partly reflect that customers who are already more engaged are more likely to join the program. PrimeStop can encourage enrollment, but a controlled test would help determine whether enrollment itself increases in-store shopping.
+
+### Q3. Do long checkout waits discourage conversion?
+
+**A. Rationale.** Waiting in line is an operations problem PrimeStop can fix, and fast service is central to the convenience promise.
+
+**B. Method.** A `group_by()` summary (average wait for each customer group), a `group_by()` of conversion rate by wait in whole minutes, a box plot (Plot 1), and a scatter plot (Plot 3).
+
+```{r q3}
+# WHY:    Q3 - do longer checkout waits go with lower conversion? (group_by x2)
+# FORMAT: result <- data %>% group_by(group) %>% summarise(...)
+# PARTS:  First table: average wait for converted vs fuel-only customers.
+#         Second table: group_by(wait_minutes = round(avg_checkout_wait_minutes)) first rounds each
+#         wait to the nearest whole minute, then groups customers by that value. round() is used
+#         to create the groups so we can see a trend (small groups at 0, 1, 9, 10 minutes are
+#         unreliable).
+q3 <- eda %>%
+  group_by(converted_f) %>%
+  summarise(customers = n(),
+            mean_wait_minutes = round(mean(avg_checkout_wait_minutes), 2))
+q3
+
+q3_by_minute <- eda %>%
+  group_by(wait_minutes = round(avg_checkout_wait_minutes)) %>%
+  summarise(customers = n(),
+            conversion_rate_pct = round(mean(converted) * 100, 1))
+q3_by_minute
+```
+
+**C. Analysis & Findings.** Converted customers face shorter waits on average (3.78 vs. 4.57 minutes). Looking by whole minutes of wait, conversion falls from 48.1% at 2 minutes, to 38.0% at 3, 32.9% at 4, 26.2% at 5, and 18.9% at 6 minutes. (The groups at 0, 1, 9 and 10 minutes have fewer than 200 customers each, so we do not rely on them.)
+
+**D. Interpretation.** Longer checkout waits are strongly associated with lower conversion rates. The difference between customers experiencing approximately 2-minute and 6-minute waits is substantial. However, other store characteristics, such as location, staffing, and customer traffic, may also contribute to this pattern. Since checkout speed is something PrimeStop can directly influence, reducing long waits is a practical area to investigate and test through store-level improvements.
+
+### Q4. Is a competitor within one mile associated with lower conversion?
+
+**A. Rationale.** Competition from Wawa, Sheetz, and Royal Farms is a stated concern. We want to understand whether stores facing nearby competition have lower conversion rates and may need additional support.
+
+**B. Method.** A `tabyl()` contingency table and a ``` group_by()``oup_by() ``` conversion rate.
+
+```{r q4}
+# WHY:    Q4 - does a competitor within 1 mile lower conversion? (tabyl + group_by, same format as Q2)
+q4_tabyl <- eda %>% tabyl(competitor_within_1mile, converted_f)
+q4_tabyl
+
+q4 <- eda %>%
+  group_by(competitor_within_1mile) %>%
+  summarise(customers = n(),
+            conversion_rate_pct = round(mean(converted) * 100, 1))
+q4
+```
+
+**C. Analysis & Findings.** With a competitor within one mile, 27.1% of customers convert (1,152 of 4,254), versus 35.6% with no nearby competitor (1,333 of 3,746).
+
+**D. Interpretation.** Customers at stores with a competitor within one mile have a conversion rate approximately 8.5 percentage points lower than customers at stores without a nearby competitor. This difference suggests that nearby competition may be an important business consideration. However, it does not prove that the competitor caused the lower conversion rate. Differences in store location, customer traffic, available amenities, and local customer characteristics could also contribute. PrimeStop should investigate these stores further before deciding where additional resources are needed.
+
+### Q5. Do customers who fuel up more often convert more?
+
+**A. Rationale.** Frequent fuelers have more chances to be pulled inside, so they may be the best group to target.
+
+**B. Method.** A `group_by()` summary and a histogram (Plot 2).
+
+```{r q5}
+# WHY:    Q5 - does conversion rise with the number of fuel purchases in the last 30 days? (group_by)
+# FORMAT: same group_by() + summarise() format as Q1
+q5 <- eda %>%
+  group_by(total_fuel_purchases_30days) %>%
+  summarise(customers = n(),
+            conversion_rate_pct = round(mean(converted) * 100, 1))
+q5
+```
+
+**C. Analysis & Findings.** Conversion rises with fueling frequency: 24.6% for customers with 1 fuel purchase in 30 days, 28.7% for 2, 31.9% for 3, 36.3% for 4, and 42.5% for 5. (Only 18 customers have 6 or more purchases, so those rates are not reliable.)
+
+**D. Interpretation.** Conversion generally rises with fuel-purchase frequency among customers with one to five purchases in the past 30 days. This suggests that frequent fuelers may be a useful customer segment to study. However, the data do not show that they will respond more strongly to an offer. The groups with six or more purchases are also very small, so their conversion rates should not be relied on. PrimeStop should test targeted promotions before prioritizing this group.
+
+### Q6. Does satisfaction with service relate to conversion?
+
+**A. Rationale.** This tests whether the overall experience, not just price or offers, affects in-store shopping.
+
+**B. Method.** A `group_by()` summary.
+
+```{r q6}
+# WHY:    Q6 - are customers who are satisfied with service more likely to convert? (group_by)
+# FORMAT: same group_by() + summarise() format as Q1
+q6 <- eda %>%
+  group_by(satisfied_with_service) %>%
+  summarise(customers = n(),
+            conversion_rate_pct = round(mean(converted) * 100, 1))
+q6
+```
+
+**C. Analysis & Findings.** Among the 6,456 customers who were satisfied with service, 33.0% converted. Among the 1,544 dissatisfied customers, 23.1% converted. This is a difference of approximately 10 percentage points.
+
+**D. Interpretation.** Customer satisfaction is associated with higher conversion rates. Customers who reported being satisfied had a conversion rate approximately 10 percentage points higher than dissatisfied customers. This suggests that the overall customer experience may be important when encouraging in-store shopping. PrimeStop should investigate the reasons behind customer dissatisfaction, including checkout delays, before deciding which improvements to prioritize.
+
+**Supporting check for Section 3.** To see whether other variables matter, we also looked at income, age group, and food service.
+
+```{r q-extra}
+# WHY:    Extra checks used later (Section 3.6) to compare with the model results.
+# FORMAT: same group_by() + summarise() format as Q1
+extra_income <- eda %>%
+  group_by(income_level) %>%
+  summarise(customers = n(), conversion_rate_pct = round(mean(converted) * 100, 1))
+extra_income
+
+extra_age <- eda %>%
+  group_by(age_group) %>%
+  summarise(customers = n(), conversion_rate_pct = round(mean(converted) * 100, 1))
+extra_age
+
+extra_food <- eda %>%
+  group_by(has_food_service) %>%
+  summarise(customers = n(), conversion_rate_pct = round(mean(converted) * 100, 1))
+extra_food
+```
+
+Conversion barely changes with income (30.4% to 31.9%) or age group (27.9% to 32.3%), but stores with food service convert 33.4% of customers versus 28.7% without it.
+
+## 2.2 Required Outputs
+
+This section has multiple descriptive summaries (2 `tabyl()` tables and the `group_by()` summaries above) and three different plots: a box plot, a histogram, and a scatter plot.
+
+```{r plot1, fig.cap = "Plot 1 (box plot). So what: customers who converted typically face shorter checkout waits; their whole box sits lower than the fuel-only box."}
+# WHY:    Plot 1 - compares the wait-time distribution of converted vs fuel-only customers (BOX PLOT).
+# FORMAT: ggplot(data, aes(x = category, y = number)) + geom_boxplot() + labs(title = , x = , y = ) + theme_light()
+# PARTS:  aes(x, y)      -> which column goes on the horizontal / vertical axis
+#         geom_boxplot() -> box = middle 50% of customers, thick line = median, dots = unusual values
+#         labs()         -> title and axis labels (every plot needs clear labels)
+#         theme_light()  -> a clean light background (used in class)
+ggplot(eda, aes(x = converted_f, y = avg_checkout_wait_minutes)) +
+  geom_boxplot(fill = "steelblue") +
+  labs(title = "Checkout Wait Time by Conversion Status",
+       x = "Customer group", y = "Average checkout wait (minutes)") +
+  theme_light()
+```
+
+```{r plot2, fig.cap = "Plot 2 (histogram). So what: most customers in both groups fuel up 2 to 3 times a month, but converted customers are somewhat more likely to fuel 4 to 5 times."}
+# WHY:    Plot 2 - shows how many customers fall at each fuel-purchase count, by group (HISTOGRAM).
+# FORMAT: ggplot(data, aes(x = number, fill = category)) + geom_histogram(binwidth = , position = "dodge")
+# PARTS:  fill = converted_f -> colors the bars by customer group
+#         binwidth = 1       -> each bar covers exactly one fuel purchase
+#         position = "dodge" -> puts the two groups' bars side by side instead of stacking
+ggplot(eda, aes(x = total_fuel_purchases_30days, fill = converted_f)) +
+  geom_histogram(binwidth = 1, position = "dodge") +
+  labs(title = "Fuel Purchases in the Past 30 Days",
+       x = "Number of fuel purchases", y = "Number of customers", fill = "Customer group") +
+  theme_light()
+```
+
+```{r plot3, fig.cap = "Plot 3 (scatter plot). So what: conversion falls steadily as the typical checkout wait gets longer, from about 48% at 2 minutes to under 20% at 6 minutes."}
+# WHY:    Plot 3 - shows the conversion rate at each wait time (SCATTER PLOT of the q3_by_minute table).
+# FORMAT: ggplot(table, aes(x = , y = )) + geom_point() + labs() + theme_light()
+# PARTS:  geom_point() -> draws one dot per row of the table (one dot per wait-minute group)
+#         size = 3     -> dot size
+ggplot(q3_by_minute, aes(x = wait_minutes, y = conversion_rate_pct)) +
+  geom_point(size = 3, color = "steelblue") +
+  labs(title = "Conversion Rate by Checkout Wait Time",
+       x = "Typical checkout wait (minutes, rounded)", y = "Conversion rate (%)") +
+  theme_light()
+```
+
+# 3. ML Model Building & Evaluation
+
+## 3.1 How we built the models
+
+All three classification models follow the same steps:
+
+1.  **Split** the data into 75% training and 25% test, keeping the same share of converters in each (stratified by `converted`). The models learn from the training data only; the test data (2,001 customers) is used once at the end to see how the model does on *new* customers.
+2.  **Recipe** (feature engineering): reduce skewness in numeric predictors (Yeo-Johnson), put numeric predictors on the same scale (normalization), and turn categorical predictors into 0/1 columns (dummy encoding). The recipe is learned from the training data only.
+3.  **Specify the model**, bundle it with the recipe in a **workflow**, and fit it with `last_fit()`.
+4.  The decision tree has settings (hyperparameters) to choose, so we tuned it with **five-fold cross-validation on the training data** (trying the settings on 5 different slices of the training data), picked the best, and then evaluated on the test set.
+
+We chose **logistic regression** (easy to explain), **LDA** (a simple alternative), and a **tuned decision tree** (can find non-straight-line patterns). Each uses the 27 remaining predictors.
+
+```{r class-prep}
+# WHY:    Builds the dataset for the CLASSIFICATION models. Removes leakage variables and identifiers
+#         (required by the guidelines) and `state` (duplicate of county, see Section 1.2).
+# FORMAT: new_data <- data %>% select(-c(col1, col2, ...)) %>% mutate(target = factor(target, levels = c(...), labels = c(...)))
+# PARTS:  select(-c(...)) -> the minus sign DROPS those columns
+#         factor(levels = c(1, 0), labels = c("yes", "no")) -> "yes" is listed first, so tidymodels treats
+#              "yes" (converted) as the positive event (Week 11). Prediction columns become .pred_yes / .pred_no
+model_df <- pc %>%
+  dplyr::select(-c(customer_id, store_id, total_convenience_visits,
+                   avg_convenience_purchase_amount, most_purchased_category, state)) %>%
+  mutate(converted = factor(converted, levels = c(1, 0), labels = c("yes", "no")))
+```
+
+```{r class-split}
+# WHY:    Step 1 of the workflow: 75% training / 25% test split (stratified), plus 5 folds for cross-validation.
+# FORMAT: split <- initial_split(data, prop = 0.75, strata = target)
+#         training_data <- split %>% training()      test_data <- split %>% testing()
+#         folds <- vfold_cv(training_data, v = 5)
+# PARTS:  prop = 0.75 -> 75% of rows go to training
+#         strata      -> keeps the same % of yes/no in both sets
+#         v = 5       -> number of cross-validation folds (the guidelines require 5)
+#         baseline    -> the accuracy we would get by ALWAYS guessing "no"; models must beat this
+set.seed(314)
+model_split    <- initial_split(model_df, prop = 0.75, strata = converted)
+model_training <- model_split %>% training()
+model_test     <- model_split %>% testing()
+
+model_folds <- vfold_cv(model_training, v = 5)
+
+model_test %>% summarise(baseline_accuracy = round(mean(converted == "no"), 3))
+```
+
+Guessing "no one converts" would be correct **68.9%** of the time on the test set (1,379 of 2,001 customers did not convert), so a useful model must beat that.
+
+```{r class-recipe}
+
+# WHY: Step 2: the feature-engineering recipe, shared by all three models.
+# FORMAT: recipe(target ~ ., data = training_data) %>%
+#        step_YeoJohnson(all_numeric(), -all_outcomes()) %>%
+#        step_normalize(all_numeric(), -all_outcomes()) %>%
+#        step_dummy(all_nominal(), -all_outcomes())
+# PARTS: target ~ . -> predict converted using all other columns
+#        step_YeoJohnson -> reduces skewness in numeric predictors
+#        step_normalize -> rescales numeric predictors to mean 0
+#                            and standard deviation 1
+#        step_dummy -> converts categorical predictors into 0/1 columns
+#        all_numeric() -> selects numeric columns
+#        all_nominal() -> selects categorical columns
+#        -all_outcomes() -> excludes the target from preprocessing
+
+model_recipe <- recipe(converted ~ ., data = model_training) %>%
+  step_YeoJohnson(all_numeric(), -all_outcomes()) %>%
+  step_normalize(all_numeric(), -all_outcomes()) %>%
+  step_dummy(all_nominal(), -all_outcomes())
+
+```
+
+## 3.2 Model 1: Logistic Regression
+
+```{r log-model}
+# MODEL 1: LOGISTIC REGRESSION (no hyperparameters, so no tuning)
+# WHY:    Estimates the probability that a customer converts; coefficients are easy to explain.
+# FORMAT: model <- model_function() %>% set_engine("engine") %>% set_mode("classification")
+#         wf    <- workflow() %>% add_model(model) %>% add_recipe(recipe)
+#         fit   <- wf %>% last_fit(split = split_object)
+# PARTS:  logistic_reg()  -> the algorithm;  set_engine("glm") -> the R function that does the math
+#         set_mode        -> "classification" because the target is yes/no
+#         workflow()      -> bundles the recipe and the model
+#         last_fit()      -> trains on the TRAINING set and tests on the TEST set in one step
+logistic_model <- logistic_reg() %>%
+  set_engine("glm") %>%
+  set_mode("classification")
+
+log_wf <- workflow() %>%
+  add_model(logistic_model) %>%
+  add_recipe(model_recipe)
+
+log_fit <- log_wf %>% last_fit(split = model_split)
+```
+
+```{r log-eval}
+# WHY:    Evaluates Model 1 on the held-out TEST set (Week 11 code).
+# FORMAT: fit %>% collect_metrics()                       -> accuracy and ROC AUC
+#         results <- fit %>% collect_predictions()        -> actual vs predicted for each test customer
+#         conf_mat(results, truth = target, estimate = .pred_class)          -> confusion matrix
+#         f_meas / precision / recall (results, truth = target, estimate = .pred_class)
+# PARTS:  truth       -> the real outcome column;  .pred_class -> the model's yes/no prediction
+#         brier_class -> an extra score that collect_metrics() adds (lower is better; not required)
+log_fit %>% collect_metrics()
+
+log_results <- log_fit %>% collect_predictions()
+
+conf_mat(log_results, truth = converted, estimate = .pred_class)
+f_meas(log_results, truth = converted, estimate = .pred_class)
+precision(log_results, truth = converted, estimate = .pred_class)
+recall(log_results, truth = converted, estimate = .pred_class)
+```
+
+```{r log-roc, fig.cap = "ROC curve, logistic regression. So what: the farther the curve bows toward the top-left corner, the better the model separates converters from non-converters; the dotted diagonal is random guessing. This curve is clearly above the diagonal."}
+# WHY:    ROC curve: shows the trade-off between catching real converters (sensitivity) and
+#         wrongly flagging non-converters (1 - specificity) at every possible cutoff.
+# FORMAT: results %>% roc_curve(truth = target, estimate = .pred_yes) %>% autoplot()
+# PARTS:  .pred_yes -> the model's predicted probability of "yes"
+#         autoplot() -> draws the curve automatically
+log_results %>%
+  roc_curve(truth = converted, .pred_yes) %>%
+  autoplot()
+```
+
+```{r vip-log, fig.cap = "Variable importance (VIP), logistic regression. So what: the variables with the largest importance move the predicted chance of converting the most; checkout wait time is first."}
+# WHY:    VIP (variable importance): ranks which predictors matter most (Week 11 code).
+# FORMAT: fit %>% extract_fit_engine() %>% vip()
+# PARTS:  extract_fit_engine() -> pulls the trained model out of the last_fit() object
+#         vip()                -> ranks the predictors. For logistic regression, "POS"/"NEG" shows
+#                                 the direction relative to the outcome "no" (the second level).
+log_fit %>%
+  extract_fit_engine() %>%
+  vip()
+```
+
+**What the results mean.** On the test set, the model got **73.6%** of customers right (accuracy) and has an **AUC of 0.741**. AUC is a score from 0.5 (coin flip) to 1.0 (perfect), and 0.741 means that if we pick one converter and one non-converter at random, the model gives the converter the higher score about 74% of the time. The confusion matrix shows 228 correct "yes" predictions, 135 wrong "yes" predictions, 394 missed converters, and 1,244 correct "no" predictions. **Precision is 0.628**: of the 363 customers the model flagged as likely converters, about 63% really converted. **Recall is 0.367**: of the 622 real converters, the model found about 37%. **F1 (0.463)** blends precision and recall into one number. In the importance results, the top predictors are checkout wait time (19.2), loyalty enrollment (13.6), offer value (8.4), competitor within one mile (7.6), food service at the store (6.7), service satisfaction (6.5), and fuel purchases (5.3). Longer waits and nearby competitors push toward *not* converting; loyalty, bigger offers, food service, satisfaction, and more fuel purchases push toward converting.
+
+## 3.3 Model 2: Linear Discriminant Analysis (LDA)
+
+```{r lda-model}
+# MODEL 2: LDA (no hyperparameters, so no tuning)
+# WHY:    A second, simple classifier. LDA assumes the two groups have a similar spread.
+# FORMAT: same as Model 1, but the model function is discrim_regularized(frac_common_cov = 1)
+# PARTS:  discrim_regularized(frac_common_cov = 1) -> 1 means LDA (0 would be QDA) (Week 12)
+#         set_engine("klaR") -> the package that does the calculation
+#         Everything else is identical to Model 1; only the names change.
+lda_model <- discrim_regularized(frac_common_cov = 1) %>%
+  set_engine("klaR") %>%
+  set_mode("classification")
+
+lda_wf <- workflow() %>%
+  add_model(lda_model) %>%
+  add_recipe(model_recipe)
+
+lda_fit <- lda_wf %>% last_fit(split = model_split)
+```
+
+```{r lda-eval}
+# WHY:    Evaluates Model 2 on the TEST set (same code and format as Model 1).
+lda_fit %>% collect_metrics()
+
+lda_results <- lda_fit %>% collect_predictions()
+
+conf_mat(lda_results, truth = converted, estimate = .pred_class)
+f_meas(lda_results, truth = converted, estimate = .pred_class)
+precision(lda_results, truth = converted, estimate = .pred_class)
+recall(lda_results, truth = converted, estimate = .pred_class)
+```
+
+```{r lda-roc, fig.cap = "ROC curve, LDA. So what: nearly identical to logistic regression, meaning LDA separates converters from non-converters about as well."}
+# WHY:    ROC curve for Model 2 (same format as Model 1). No VIP plot: the class notes do not
+#         provide one for LDA ("where available" in the guidelines).
+lda_results %>%
+  roc_curve(truth = converted, .pred_yes, event_level = "first") %>%
+  autoplot()
+```
+
+**What the results mean.** LDA scored 73.6% accuracy and 0.745 AUC on the test set, performing very similarly to logistic regression. Its confusion matrix shows that it correctly identified 237 converters and 1,236 non-converters, while making 143 false-positive predictions and missing 385 actual converters. Precision was 0.624, meaning that about 62% of customers it predicted would convert actually converted. Recall was 0.381, meaning it identified about 38% of all actual converters. Its F1 score was 0.473, which balances precision and recall. A variable-importance plot is not available for LDA.
+
+## 3.4 Model 3: Decision Tree (tuned with 5-fold cross-validation)
+
+```{r tree-model}
+# MODEL 3: DECISION TREE WITH HYPERPARAMETER TUNING (Week 13 code)
+# WHY:    Finds simple "if-then" rules. Its settings (hyperparameters) are chosen by 5-fold
+#         cross-validation on the TRAINING set only, never on the test set.
+# FORMAT: model <- decision_tree(param1 = tune(), param2 = tune(), ...) %>% set_engine("rpart") %>% set_mode("classification")
+#         wf     <- workflow() %>% add_model(model) %>% add_recipe(recipe)
+#         grid   <- grid_regular(param1(), param2(), ..., levels = n)
+#         tuning <- wf %>% tune_grid(resamples = folds, grid = grid)
+#         tuning %>% show_best("roc_auc")                   -> see the best combinations
+#         best   <- tuning %>% select_best(metric = "roc_auc")
+#         final_wf <- wf %>% finalize_workflow(best)        -> plug the winning settings in
+#         fit    <- final_wf %>% last_fit(split)            -> train on training set, test on test set
+# PARTS:  tune()           -> placeholder meaning "find the best value for this setting"
+#         cost_complexity  -> pruning strength (bigger = simpler tree)
+#         tree_depth       -> maximum number of splits from the top to the bottom of the tree
+#         min_n            -> minimum customers in a group before it may split again
+#         grid_regular(levels = 3) -> tests 3 values of each setting = 27 combinations
+#         resamples = model_folds  -> uses the 5 folds made earlier (27 x 5 = 135 small fits)
+tree_model <- decision_tree(cost_complexity = tune(),
+                            tree_depth = tune(),
+                            min_n = tune()) %>%
+  set_engine("rpart") %>%
+  set_mode("classification")
+
+tree_wf <- workflow() %>%
+  add_model(tree_model) %>%
+  add_recipe(model_recipe)
+
+tree_grid <- grid_regular(cost_complexity(),
+                          tree_depth(),
+                          min_n(),
+                          levels = 3)
+
+set.seed(314)
+tree_tuning <- tree_wf %>%
+  tune_grid(resamples = model_folds,
+            grid = tree_grid)
+
+tree_tuning %>% show_best(metric = "roc_auc")
+
+best_tree <- tree_tuning %>% select_best(metric = "roc_auc")
+best_tree
+
+final_tree_wf <- tree_wf %>% finalize_workflow(best_tree)
+
+tree_fit <- final_tree_wf %>% last_fit(split = model_split)
+```
+
+Cross-validation tried 27 combinations of settings. The winner (cost complexity about 0, tree depth 8, minimum node size 40) had an average cross-validated AUC of **0.697**.
+
+```{r tree-eval}
+# WHY:    Evaluates the tuned tree on the TEST set (same code and format as Models 1 and 2).
+tree_fit %>% collect_metrics()
+
+tree_results <- tree_fit %>% collect_predictions()
+
+conf_mat(tree_results, truth = converted, estimate = .pred_class)
+f_meas(tree_results, truth = converted, estimate = .pred_class)
+precision(tree_results, truth = converted, estimate = .pred_class)
+recall(tree_results, truth = converted, estimate = .pred_class)
+```
+
+```{r tree-roc, fig.cap = "ROC curve, tuned decision tree. So what: the tree's curve is lower and bumpier than the other two, so it separates the groups less well."}
+# WHY:    ROC curve for Model 3 (same format as Model 1).
+tree_results %>%
+  roc_curve(truth = converted, .pred_yes, event_level = "first") %>%
+  autoplot()
+```
+
+```{r tree-vip, fig.cap = "Variable importance (VIP), decision tree. So what: the tree also relies most on checkout wait, offer value, and loyalty."}
+# WHY:    VIP for the tree (Week 13 code): which variables the tree used most for splitting.
+# FORMAT: fit_object <- final_workflow %>% fit(data = training_data) %>% extract_fit_parsnip()
+#         vip(fit_object)
+tree_wf_fit <- final_tree_wf %>%
+  fit(data = model_training) %>%
+  extract_fit_parsnip()
+
+vip(tree_wf_fit)
+```
+
+**What the results mean.** The tuned tree scored **69.6% accuracy and 0.686 AUC** on the test set, the lowest of the three, and barely above the 68.9% "always no" baseline. It finds more converters (recall 0.415) but at the cost of many more wrong "yes" calls (245), so precision drops to 0.513. F1 is 0.459. Its top variables are checkout wait (155.5), offer value (111.4), loyalty (82.4), and "no offer" (78.0). It also leans on weaker variables such as commute distance, parking spots, and days since first visit, which suggests it is partly fitting noise.
+
+## 3.5 Model Comparison Table (Mandatory)
+
+| Model | Accuracy | Confusion matrix (TP, FP, FN, TN) | Precision | Recall | F1 | AUC |
+|-----------|-----------|-----------|-----------|-----------|-----------|-----------|
+| Logistic regression | 0.736 | 228, 135, 394, 1,244 | 0.628 | 0.367 | 0.463 | 0.741 |
+| LDA | 0.736 | 237, 143, 385, 1,236 | 0.624 | 0.381 | 0.473 | 0.745 |
+| Decision tree (tuned) | 0.696 | 258, 245, 364, 1,134 | 0.513 | 0.415 | 0.459 | 0.686 |
+
+*Note: TP = true positives, FP = false positives, FN = false negatives, and TN = true negatives.*
+
+Confusion matrix cells: TP = predicted convert and did; FP = predicted convert but did not; FN = predicted no but did convert; TN = predicted no and did not.
+
+**Which model do we recommend?** We recommend logistic regression because it provides a good balance of predictive performance and interpretability. Its accuracy was 73.6%, with an AUC of 0.741. LDA performed very similarly, with the same accuracy and a slightly higher AUC of 0.745. LDA also had slightly higher recall, while logistic regression had slightly higher precision. Logistic regression is easier to explain to business executives, and its variable-importance results help identify useful predictors of conversion. LDA is a close alternative, particularly if the main priority is distinguishing between converters and non-converters. The tuned decision tree had the lowest AUC and accuracy, although it identified a larger share of actual converters.
+
+The models also involve trade-offs. Logistic regression has the highest precision (0.628), closely followed by LDA (0.624), meaning that these models are more accurate when identifying customers likely to convert than the decision tree (0.513). The decision tree has the highest recall (0.415), meaning it identifies a larger share of actual converters, but it also produces more false positives. LDA has slightly higher recall (0.381) and F1 (0.473) than logistic regression (0.367 and 0.463, respectively). All three models miss many actual converters, and their accuracy is only modestly above the 68.9% baseline. Therefore, logistic regression is best used to rank customers by estimated conversion likelihood rather than to make certain yes-or-no predictions.
+
+## 3.6 EDA Model Comparison
+
+The exploratory findings and classification models point to several of the same useful predictors. Checkout wait time ranked highest in the logistic regression and decision-tree importance results, consistent with its strong descriptive association with conversion. Loyalty enrollment and offer value were also important model predictors. Nearby competition, service satisfaction, and fuel-purchase frequency appeared among the logistic regression’s other important predictors, while income and age showed relatively small differences in the EDA. Food service was also among the important logistic regression predictors, consistent with the 33.4% versus 28.7% conversion-rate difference in the supporting analysis. Variable-importance scores indicate how useful predictors are to a fitted model; they do not establish causal effects. The exploratory comparisons and models therefore provide complementary evidence of predictive patterns, not proof of cause.
+
+## 3.7 Regression Model: Predicting Convenience Visits (converted customers only)
+
+Among the 2,485 customers who converted, we predicted `total_convenience_visits` (visits in the past 30 days; the average is 4.35) with linear regression, using the same recipe steps, a 75/25 split, and the same workflow format.
+
+```{r reg-model}
+# REGRESSION: predict the NUMBER of convenience visits among customers who CONVERTED (Week 10 code)
+# WHY:    Shows how engaged converted customers are and what drives repeat visits.
+# FORMAT: reg_data <- data %>% filter(condition) %>% select(-c(...))
+#         split <- initial_split(reg_data, prop = 0.75, strata = outcome)
+#         recipe(outcome ~ ., data = training) %>% step_dummy() %>% step_YeoJohnson() %>% step_normalize()
+#         model <- linear_reg() %>% set_engine("lm") %>% set_mode("regression")
+#         workflow() %>% add_model() %>% add_recipe()   ->   last_fit(split)
+# PARTS:  filter(converted == 1) -> keeps ONLY customers who converted (required by the guidelines)
+#         select(-c(...))        -> drops the IDs, the target `converted`, the other downstream variables,
+#                                   and `state` (duplicate of county)
+#         strata = total_convenience_visits -> keeps similar visit counts in both sets
+reg_df <- pc %>%
+  filter(converted == 1) %>%
+  dplyr::select(-c(customer_id, store_id, converted,
+                   avg_convenience_purchase_amount, most_purchased_category, state))
+
+set.seed(314)
+reg_split    <- initial_split(reg_df, prop = 0.75, strata = total_convenience_visits)
+reg_training <- reg_split %>% training()
+reg_test     <- reg_split %>% testing()
+
+reg_recipe <- recipe(total_convenience_visits ~ ., data = reg_training) %>%
+  step_YeoJohnson(all_numeric(), -all_outcomes()) %>%
+  step_normalize(all_numeric(), -all_outcomes()) %>%
+  step_dummy(all_nominal(), -all_outcomes())
+
+lm_model <- linear_reg() %>%
+  set_engine("lm") %>%
+  set_mode("regression")
+
+reg_wf <- workflow() %>%
+  add_model(lm_model) %>%
+  add_recipe(reg_recipe)
+
+reg_fit <- reg_wf %>% last_fit(split = reg_split)
+```
+
+```{r reg-eval}
+# WHY:    Held-out RMSE and R-squared, plus the Week 10 actual-vs-predicted plot.
+# FORMAT: fit %>% collect_metrics()
+#         ggplot(results, aes(x = .pred, y = actual)) + geom_point() + geom_abline(intercept = 0, slope = 1)
+# PARTS:  rmse -> typical size of a prediction miss, in visits;  rsq -> share of differences explained
+#         geom_abline(intercept = 0, slope = 1) -> the "perfect prediction" line
+reg_fit %>% collect_metrics()
+```
+
+```{r reg-plot, fig.cap = "Actual vs. predicted visits, test set. So what: points far from the orange line are misses; the wide scatter shows the model predicts visits only roughly."}
+reg_results <- reg_fit %>% collect_predictions()
+
+ggplot(data = reg_results, mapping = aes(x = .pred, y = total_convenience_visits)) +
+  geom_point(color = "steelblue", alpha = 0.5) +
+  geom_abline(intercept = 0, slope = 1, color = "orange") +
+  labs(title = "Regression Results - Test Set",
+       x = "Predicted convenience visits", y = "Actual convenience visits") +
+  theme_light()
+```
+
+```{r reg-coef}
+# WHY:    Coefficients (the effect of each variable) and importance (Week 10 code).
+# FORMAT: fit %>% extract_fit_engine() %>% tidy()      -> table of coefficients
+#         fit %>% extract_fit_engine() %>% glance()    -> overall fit of the model on the training data
+#         fit %>% extract_fit_engine() %>% vip()       -> importance plot
+# PARTS:  tidy()   -> one row per variable: estimate (effect size) and p.value (is it real or chance?)
+#         filter(term %in% c(...)) -> keeps only the two rows we discuss (the full table is in the Appendix)
+reg_tidy <- reg_fit %>% extract_fit_engine() %>% tidy()
+
+reg_tidy %>% filter(term %in% c("total_fuel_purchases_30days", "enrolled_in_loyalty"))
+
+reg_fit %>% extract_fit_engine() %>% glance()
+```
+
+```{r reg-vip, fig.cap = "Variable importance (VIP), regression. So what: loyalty enrollment and fuel-purchase frequency were the most useful predictors of convenience visits among customers who had converted. Variable importance shows predictive usefulness, not proof that these factors cause more visits."}
+reg_fit %>%
+  extract_fit_engine() %>%
+  vip()
+```
+
+**Performance in plain language.** On customers the model had not seen, the RMSE was 1.83 visits, meaning that its predictions were typically off by approximately 1.8 convenience visits per month. This is relatively large compared with the average of 4.35 visits. The held-out R-squared was 0.183, indicating that the model accounts for approximately 18.3% of the variation in convenience visits in the test data. This suggests that the model has limited predictive fit and that other factors not included in our data may also influence how frequently customers visit. Overall, the model can help identify general patterns among converted customers, but it is not sufficiently accurate to predict an individual customer's monthly visits precisely.
+
+**Interpreting the coefficients.** The regression predictors were transformed and standardized during preprocessing. Therefore, the coefficients represent changes in predicted monthly convenience visits for a one-unit increase in each processed predictor, holding the other predictors constant. The coefficient for total_fuel_purchases_30days is 0.722 (p less than 0.001), indicating a positive relationship between transformed fuel-purchase frequency and predicted convenience visits. The coefficient for enrolled_in_loyalty is 0.522 (p less than 0.001), also indicating a positive relationship between the processed loyalty-enrollment variable and predicted visits. These coefficients show that fuel-purchase frequency and loyalty enrollment are important predictors, but they should not be interpreted directly as the effect of one additional fuel purchase or as an exact number of additional visits for loyalty members.
+
+## 3.8 EDA Regression Model Comparison
+
+The EDA and regression both show a positive relationship between fuel-purchase frequency and customer activity. Among converted customers, average visits rose from 3.4 for customers with one fuel purchase to 5.8 for those with five purchases. Loyalty enrollment was also an important predictor in the regression. Checkout wait and offer value were less prominent in the repeat-visit model than in the conversion models. This suggests that the factors useful for predicting initial conversion may differ from those useful for predicting visit frequency after conversion. However, these results represent predictive relationships rather than proof that any one factor causes repeat visits to increase.
+
+# 4. Recommendations
+
+**Recommendation 1: Cut checkout wait times, starting with the slowest stores.**
+
+- **Insight:** Conversion rates were 48.1% at stores with approximately 2-minute waits and 18.9% at stores with approximately 6-minute waits. Checkout wait time was also the strongest predictor in the classification models. Although other store and customer differences may contribute to this relationship, the findings suggest that checkout speed deserves attention.
+- **Action:** Find the stores with the longest average waits and add registers, self-checkout, or peak-hour staffing, aiming for under 4 minutes.
+- **Impact:** Moving a store from a 6-minute to a 4-minute wait is linked to about 14 more conversions per 100 customers (18.9% to 32.9%). This is a link, not a guarantee, so confirm it with a pilot.
+- **Owner:** Operations.
+
+**Recommendation 2: Test \$2 to \$3 app offers before expanding promotions.**
+
+- **Insight:** Conversion rates were 21.4% with no offer, 38.2% with a \$2 offer, and 44.5% with a \$3 offer. App offers also had higher conversion rates than pump-screen offers at each dollar value. However, these differences do not prove that the offers caused higher conversion.
+
+- **Action:** Run a controlled promotion test comparing no offer, \$2 offers, and \$3 offers. Where possible, randomly assign eligible customers to the different offer groups and compare their conversion rates. Also compare app and pump-screen channels. Evaluate the results alongside offer costs and additional in-store profit before selecting a standard promotion.
+
+- **Impact:** Identify which offer value and channel produce the best balance between increased conversion and promotional costs.
+
+- **Owner:** Marketing, with Analytics.
+
+**Recommendation 3: Push loyalty sign-ups, and add a loyalty program where there is none.**
+
+- **Insight:** Loyalty members had a higher conversion rate than non-members (39.6% versus 23.9%). Among converted customers, loyalty enrollment was also a statistically significant predictor of convenience visits. These findings suggest that loyalty membership is associated with both initial conversion and repeat shopping, although they do not establish that enrollment alone causes these differences.
+- **Action:** Offer a sign-up bonus at the pump and the register, and extend the program to stores that do not have one.
+- **Impact:** Potentially increase in-store conversion and encourage more frequent repeat visits among customers who join the program.
+- **Owner:** Product (loyalty program), with Marketing.
+
+**Recommendation 4: Prioritize stores facing nearby competition and evaluate food service opportunities.**
+
+- **Insight:** Stores with a competitor within one mile had a conversion rate of 27.1%, compared with 35.6% at stores without a nearby competitor. Stores with food service had a conversion rate of 33.4%, compared with 28.7% at stores without it. Both variables also appeared among the important predictors in the logistic regression. However, store location, customer traffic, and other differences could contribute to these patterns.
+
+- **Action:** Review competitor-adjacent stores to identify differences in customer traffic, service quality, checkout times, and available amenities. Prioritize operational improvements where needed and evaluate the potential costs and benefits of introducing food service at suitable locations.
+
+- **Impact:** Help PrimeStop identify stores that may need additional support and opportunities to improve their competitiveness.
+
+- **Owner:** Operations and Marketing.
+
+**Recommendation 5: Develop a pre-offer customer scoring approach and reward frequent fueling.**
+
+- **Insight:** The logistic regression achieved an AUC of 0.741, indicating moderate ability to distinguish between customers who converted and those who did not. However, its current predictors include offer value and offer channel, which means it cannot be used directly as a pre-offer scoring model without further adjustment. Frequent fuelers also showed higher conversion rates and were important predictors of repeat visits.
+
+- **Action:** Develop a separate conversion model using only information available before an offer is selected, such as fuel-purchase frequency, loyalty enrollment, and store characteristics. Use this model to rank customers by their estimated likelihood of conversion. Then conduct randomized tests comparing different offer values and channels among comparable customers to identify which incentives generate additional conversions. PrimeStop can also explore loyalty rewards for frequent fuelers.
+
+- **Impact:** Help PrimeStop identify promising customer segments before selecting promotions and determine which offers generate additional conversions rather than simply targeting customers who were already likely to shop inside.
+
+- **Owner:** Analytics, with Marketing and the Loyalty Program team.
+
+# 5. Conclusion
+
+We set out to understand why many PrimeStop fuel customers do not shop inside and how the company could encourage more in-store purchases. Only 31.1% of customers in our dataset converted. The exploratory analysis identified several characteristics associated with conversion, including checkout wait time, offer value and channel, loyalty membership, nearby competitors, fueling frequency, and service satisfaction.
+
+Three classification models (logistic regression, LDA, and a tuned decision tree) were evaluated using held-out test data. Logistic regression and LDA performed similarly, with 73.6% accuracy and AUC values of 0.741 and 0.745, respectively. LDA had a slightly higher AUC, while logistic regression was easier to interpret. We recommend logistic regression because it provides a reasonable balance of predictive performance and interpretability. The tuned decision tree performed less effectively overall, although it identified a larger share of actual converters. Among customers who converted, the regression model identified fuel-purchase frequency and loyalty enrollment as important predictors of convenience visits. However, its held-out R-squared of 0.183 indicates limited predictive fit.
+
+**Consistency between EDA and ML.** The exploratory analysis and classification models identified similar patterns. Checkout wait time was the strongest predictor of conversion, while loyalty enrollment and offer value were also important. Nearby competition, service satisfaction, and fuel-purchase frequency appeared among the other relevant predictors. The regression analysis showed a different pattern for repeat visits, where fuel-purchase frequency and loyalty enrollment were more important. Although these results are consistent across the two analytical approaches, they show associations and predictive relationships rather than proof that changing any single factor will cause conversion or repeat visits to increase. This distinction is important when deciding which recommendations to implement.
+
+**Limitations.**
+
+- The data are simulated, so real-world results may differ.
+- The exploratory comparisons show associations rather than proof of cause. Differences in customer characteristics, store locations, traffic, and offer assignment may explain part of the observed conversion gaps. In particular, customers receiving different offers may not have been comparable before receiving those offers.
+- Classification accuracy is only about 5 points above the "always no" baseline and the models miss most converters (recall of 36% to 42%), so they are best for ranking, not firm predictions.
+- The regression explains only about 18% of visit differences.
+- We do not have offer costs or store margins, so we cannot calculate profit.
+- Conversion is measured over a short window, and some groups are small (for example, only a few customers with 6 or more fuel purchases).
+- Results come from one train/test split, and the tree's best setting sat at the edge of the search range.
+- The classification models include offer value and offer channel as predictors. Therefore, the current model cannot directly serve as a pre-offer scoring tool for selecting customers before an offer is assigned. A separate model using only information available before offer selection would be needed for that purpose.
+
+**What additional evidence would help?** A controlled pilot would help PrimeStop determine whether the recommendations produce actual improvements. For example, similar stores could be assigned to different checkout improvement strategies, while eligible customers could be randomly assigned to no offer, \$2 offers, or \$3 offers. Tracking conversion rates, offer costs, in-store spending, and repeat visits over a longer period would help measure the actual business impact. Additional customer and store information could also improve the predictive models and help explain differences that are not captured in the current dataset.
+
+# 6. Appendix/Appendices
+
+## Appendix A: Regression coefficient table
+
+This is the coefficient table behind the regression results discussed in Section 3.7. The numeric predictors were transformed and standardized, while categorical predictors were dummy encoded during preprocessing.
+
+```{r appendix-coef}
+# WHY:    Shows every coefficient of the regression model (tidy() table from Week 10).
+reg_tidy
+```
+
+## Appendix B: All R code
+
+Below is all the R code used in this report, in the order it runs. Every chunk begins with comments explaining why it is used (WHY), the general format of the code (FORMAT), and what each part represents (PARTS).
+
+```{r appendix-code, ref.label = setdiff(knitr::all_labels(), c("appendix-code", "setup")), echo=TRUE, eval=FALSE}
+```
+
+--- End of the Project ---
